@@ -12,7 +12,7 @@ import uuid
 
 
 def git(repo, *args, data=None, env=None):
-    result = subprocess.run(["git", "-C", str(repo), *args], input=data,
+    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), *args], input=data,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if result.returncode:
         raise ValueError(f"git {' '.join(args)}\n{result.stderr.decode(errors='replace')}")
@@ -264,7 +264,12 @@ def main():
     p.add_argument("--base", required=True)
     p.add_argument("--out", type=Path, required=True, help="Write the JSON report outside the repository")
     args = parser.parse_args()
+    # Hook environments can redirect even git -C into a different repository or index.
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"):
+        os.environ.pop(key, None)
     try:
+        args.repo = os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))
         if args.command == "plan":
             plan, _ = inspect(args.repo, args.commit, args.base)
             args.out.write_text(json.dumps(plan, indent=2) + "\n")

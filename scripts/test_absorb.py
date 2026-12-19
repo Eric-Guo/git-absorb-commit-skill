@@ -508,9 +508,15 @@ class AbsorbTest(unittest.TestCase):
         contaminated = dict(self.env, GIT_DIR=str(sentinel / ".git"), GIT_WORK_TREE=str(sentinel),
                             GIT_INDEX_FILE=str(sentinel / ".git" / "index"),
                             GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.name", GIT_CONFIG_VALUE_0="Injected")
-        result = subprocess.run([sys.executable, __file__, "AbsorbTest.test_binary_addition_is_rejected"],
+        self.write("fix.txt", "initial\n")
+        self.commit("owner")
+        self.write("fix.txt", "updated\n")
+        self.commit("cleanup")
+        result = subprocess.run([sys.executable, str(SCRIPT), "plan", "--repo", str(self.repo),
+                                 "--base", self.base, "--commit", "HEAD", "--out", str(self.planpath)],
                                 env=contaminated, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.planpath.read_text())["hunks"][0]["file"], "fix.txt")
         self.assertEqual(subprocess.check_output(command + ["rev-parse", "HEAD"], env=self.env), before_head)
         self.assertEqual(subprocess.check_output(command + ["status", "--porcelain"], env=self.env), before_status)
         self.assertEqual((sentinel / ".git" / "index").read_bytes(), before_index)
