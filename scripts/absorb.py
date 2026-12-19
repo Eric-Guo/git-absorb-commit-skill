@@ -104,6 +104,28 @@ def inspect(repo, commit, base, allow_single=False, allow_older=True):
     return {"head": head, "commit": commit, "base": base, "branch": branch, "hunks": hunks}, commits
 
 
+def link_plan(repo, base, selected):
+    head, base, branch, commits = history(repo, base)
+    wanted = {sha(repo, ref) for ref in selected}
+    if not wanted.issubset(commits):
+        raise ValueError("Selected commits must be on the current branch after the base.")
+    hunks = []
+    for commit in commits:
+        if wanted and commit not in wanted:
+            continue
+        rows = list(changes(repo, commit))
+        if not rows or any(a != "160000" or b != a or kind != "M" for a, b, _, _, kind, _ in rows):
+            if wanted:
+                raise ValueError(f"Not a pointer-only update: {commit}")
+            continue
+        subject = git(repo, "show", "-s", "--format=%s", commit).decode().strip()
+        for _, _, old, new, _, path in rows:
+            hunks.append(dict(link_hunk(path, old, new, len(hunks) + 1), commit=commit, subject=subject))
+    if not hunks:
+        raise ValueError("No pointer-only commits found after the base.")
+    return {"mode": "links", "selection": sorted(wanted), "head": head, "base": base, "branch": branch, "hunks": hunks}, commits
+
+
 def check_link(repo, env, path, old, context):
     entry = git(repo, "ls-files", "--stage", "-z", "--", path, env=env)
     if entry != f"160000 {old} 0\t{path}\0".encode():
@@ -192,10 +214,19 @@ def create_commit(repo, raw_commit, tree, parent, env):
 
 def apply(repo, planpath, keep_unassigned=False):
     plan = json.loads(planpath.read_text())
-    fresh, commits = inspect(repo, plan["commit"], plan["base"])
-    cleanup = plan["commit"]
-    sources = [cleanup]
-    eligible = commits[:commits.index(cleanup)]
+    batch = plan.get("mode") == "links"
+    if batch:
+        if keep_unassigned:
+            raise ValueError("Select only the desired pointer commits with plan-links --commit.")
+        fresh, commits = link_plan(repo, plan["base"], plan["selection"])
+        sources = list(dict.fromkeys(h["commit"] for h in fresh["hunks"]))
+        eligible = set(commits).difference(sources)
+        cleanup = None
+    else:
+        fresh, commits = inspect(repo, plan["commit"], plan["base"])
+        cleanup = plan["commit"]
+        sources = [cleanup]
+        eligible = commits[:commits.index(cleanup)]
     if len(plan["hunks"]) != len(fresh["hunks"]):
         raise ValueError("Plan hunks changed; regenerate it.")
     for supplied, expected in zip(plan["hunks"], fresh["hunks"]):
@@ -215,9 +246,15 @@ def apply(repo, planpath, keep_unassigned=False):
     positions = {c: i for i, c in enumerate(commits)}
     earliest = min(positions[c] for c in targets.union(sources))
     assignments = {}
+    last = {}
     for h in plan["hunks"]:
         if h["target"] is None:
             continue
+        if batch:
+            path = h["file"]
+            if last.get(path, -1) > positions[h["target"]]:
+                raise ValueError(f"Gitlink updates out of order for {path!r}.")
+            last[path] = positions[h["target"]]
         assignments.setdefault(h["target"], []).append(h)
     skipped = set(sources)
     raw = {c: git(repo, "cat-file", "commit", c) for c in commits[earliest:]}
@@ -249,7 +286,7 @@ def apply(repo, planpath, keep_unassigned=False):
             raise ValueError("Checkout changed during rewrite; branch was not updated.")
         report = {"head": parent, "backup": backup, "destinations": len(targets), "mapping": mapping,
                   "residual": mapping.get(cleanup), "residual_hunks": len(residual),
-                  "absorbed": cleanup,
+                  "absorbed": sources if batch else cleanup,
                   "replayed_descendants": sum(c not in skipped for c in commits[positions[sources[0]] + 1:])}
         planpath.with_suffix(".result.json").write_text(json.dumps(report, indent=2) + "\n")
         git(repo, "update-ref", "-m", "absorb changes into reviewed owners", plan["branch"], parent, plan["head"])
@@ -304,6 +341,11 @@ def main():
     p.add_argument("--commit", required=True)
     p.add_argument("--base", required=True)
     p.add_argument("--out", type=Path, required=True)
+    p = sub.add_parser("plan-links", help="Plan a batch of submodule pointer-only updates")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--base", required=True)
+    p.add_argument("--commit", action="append", default=[], help="Repeat to limit selection; default scans base..HEAD")
+    p.add_argument("--out", type=Path, required=True)
     p = sub.add_parser("apply")
     p.add_argument("--repo", required=True)
     p.add_argument("--plan", type=Path, required=True)
@@ -322,8 +364,11 @@ def main():
         os.environ.pop(key, None)
     try:
         args.repo = os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))
-        if args.command == "plan":
-            plan, _ = inspect(args.repo, args.commit, args.base)
+        if args.command in ("plan", "plan-links"):
+            if args.command == "plan-links":
+                plan, _ = link_plan(args.repo, args.base, args.commit)
+            else:
+                plan, _ = inspect(args.repo, args.commit, args.base)
             args.out.write_text(json.dumps(plan, indent=2) + "\n")
             print(f"Saved {len(plan['hunks'])} hunks to {args.out}; review every target before apply.")
         elif args.command == "apply":

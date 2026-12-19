@@ -537,6 +537,12 @@ class AbsorbTest(unittest.TestCase):
         self.git("add", "api.txt")
         return self.pointer_commit("introduce modules", (self.module, "1"), (self.other, "2"))
 
+    def links(self, *options):
+        result = self.command("plan-links", "--repo", str(self.repo), "--base", self.base,
+                              "--out", str(self.planpath), *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(self.planpath.read_text())
+
     def assert_pointer(self, commit, path, digit):
         self.assertEqual(self.git("rev-parse", commit + ":" + path).decode().strip(), digit * len(self.base))
 
@@ -550,7 +556,7 @@ class AbsorbTest(unittest.TestCase):
         self.git("-C", str(child), "commit", "--quiet", "--allow-empty", "-m", "updated")
         child_head = self.git("-C", str(child), "rev-parse", "HEAD")
         head = self.commit("use updated library")
-        plan = self.plan()
+        plan = self.links()
         plan["hunks"][0]["target"] = owner
         self.git("config", "submodule.vendor/library.ignore", "all")
         pending = child / "local.txt"
@@ -584,6 +590,42 @@ class AbsorbTest(unittest.TestCase):
         self.assertEqual(self.git("show", "HEAD^:api.txt"), b"fixed\n")
         self.assertEqual(report["residual_hunks"], 1)
 
+    def test_batch_sequential_updates_both_directions_and_multiple_paths(self):
+        owner = self.pointer_fixture()
+        first = self.pointer_commit("sync modules", (self.module, "3"), (self.other, "4"))
+        self.write("release.txt", "release\n")
+        release = self.commit("release")
+        head = self.pointer_commit("follow up", (self.module, "5"))
+        self.git("config", "diff.ignoreSubmodules", "all")
+        self.git("config", "diff.submodule", "log")
+        plan = self.links()
+        self.assertEqual(len(plan["hunks"]), 3)
+        for h in plan["hunks"]:
+            self.assertIsNone(h["target"])
+            h["target"] = owner if h["file"] == self.other else release
+        result = self.apply(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assert_rewrite(head, report)
+        self.assertEqual(report["absorbed"], [first, head])
+        self.assertEqual(report["destinations"], 2)
+        self.assert_pointer("HEAD^", self.module, "1")
+        self.assert_pointer("HEAD^", self.other, "4")
+        self.assert_pointer("HEAD", self.module, "5")
+
+    def test_single_gitlink_replays_unselected_later_update(self):
+        owner = self.pointer_fixture()
+        first = self.pointer_commit("first", (self.module, "3"))
+        head = self.pointer_commit("second", (self.module, "4"))
+        self.git("config", "diff.ignoreSubmodules", "all")
+        self.git("config", "diff.submodule", "log")
+        plan = self.links("--commit", first)
+        plan["hunks"][0]["target"] = owner
+        result = self.apply(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_rewrite(head, json.loads(result.stdout))
+        self.assert_pointer("HEAD^", self.module, "3")
+
     def test_gitlink_conflict_and_tamper_preserve_checkout(self):
         owner = self.pointer_fixture()
         self.pointer_commit("first", (self.module, "3"))
@@ -593,6 +635,32 @@ class AbsorbTest(unittest.TestCase):
         self.assert_rejected(plan, "Gitlink conflict")
         plan["hunks"][0]["old"] = "1" * len(self.base)
         self.assert_rejected(plan, "Only hunk target fields")
+
+    def test_batch_rejects_mixed_sources_and_wrong_order(self):
+        owner = self.pointer_fixture()
+        self.write("release.txt", "release\n")
+        later = self.commit("later")
+        self.pointer_commit("first", (self.module, "3"))
+        self.pointer_commit("second", (self.module, "4"))
+        result = self.command("plan-links", "--repo", str(self.repo), "--base", self.base,
+                              "--commit", owner, "--out", str(self.planpath))
+        self.assertIn("Not a pointer-only update", result.stderr)
+        plan = self.links()
+        plan["hunks"][0]["target"] = later
+        plan["hunks"][1]["target"] = owner
+        self.assert_rejected(plan, "out of order")
+        plan["hunks"].pop()
+        self.assert_rejected(plan, "Plan hunks changed")
+
+    def test_batch_rejects_target_removed_by_same_plan(self):
+        owner = self.pointer_fixture()
+        first = self.pointer_commit("first", (self.module, "3"))
+        self.pointer_commit("second", (self.module, "4"))
+        plan = self.links()
+        plan["hunks"][0]["target"] = owner
+        plan["hunks"][1]["target"] = first
+        self.assert_rejected(plan, "eligible target")
+        self.assert_rejected(plan, "plan-links --commit", "--keep-unassigned")
 
     def test_uninitialized_gitlink_addition_needs_separate_review(self):
         self.write("setup.txt", "setup\n")
