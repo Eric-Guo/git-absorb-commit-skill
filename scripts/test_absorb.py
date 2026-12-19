@@ -521,6 +521,100 @@ class AbsorbTest(unittest.TestCase):
         self.assertEqual(subprocess.check_output(command + ["status", "--porcelain"], env=self.env), before_status)
         self.assertEqual((sentinel / ".git" / "index").read_bytes(), before_index)
 
+    # Deliberately use absent object IDs, like a clone without initialized submodules.
+    module = "deps/[lib] one"
+    other = "deps/工具"
+
+    def pointer_commit(self, message, *pairs):
+        for path, digit in pairs:
+            (self.repo / path).mkdir(parents=True, exist_ok=True)
+            self.git("update-index", "--add", "--cacheinfo", "160000", digit * len(self.base), path)
+        self.git("commit", "--quiet", "-m", message)
+        return self.git("rev-parse", "HEAD").decode().strip()
+
+    def pointer_fixture(self):
+        self.write("api.txt", "draft\n")
+        self.git("add", "api.txt")
+        return self.pointer_commit("introduce modules", (self.module, "1"), (self.other, "2"))
+
+    def assert_pointer(self, commit, path, digit):
+        self.assertEqual(self.git("rev-parse", commit + ":" + path).decode().strip(), digit * len(self.base))
+
+    def test_real_child_checkout_stays_unchanged_and_dirty_child_blocks_apply(self):
+        child = self.repo / "vendor" / "library"
+        child.mkdir(parents=True)
+        self.git("-C", str(child), "init", "--quiet", "--template=")
+        self.git("-C", str(child), "commit", "--quiet", "--allow-empty", "-m", "initial")
+        self.git("submodule", "add", "--quiet", "--", "./vendor/library", "vendor/library")
+        owner = self.commit("register library")
+        self.git("-C", str(child), "commit", "--quiet", "--allow-empty", "-m", "updated")
+        child_head = self.git("-C", str(child), "rev-parse", "HEAD")
+        head = self.commit("use updated library")
+        plan = self.plan()
+        plan["hunks"][0]["target"] = owner
+        self.git("config", "submodule.vendor/library.ignore", "all")
+        pending = child / "local.txt"
+        pending.write_text("keep me\n")
+        result = self.apply(plan)
+        self.assertIn("Working tree must be clean", result.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), head)
+        self.assertEqual(pending.read_text(), "keep me\n")
+        pending.unlink()
+        result = self.apply(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_rewrite(head, json.loads(result.stdout))
+        self.assertEqual(self.git("-C", str(child), "rev-parse", "HEAD"), child_head)
+        self.assertEqual(self.git("-C", str(child), "status", "--porcelain"), b"")
+
+    def test_mixed_gitlink_and_text_with_residual(self):
+        owner = self.pointer_fixture()
+        self.write("api.txt", "fixed\n")
+        self.git("add", "api.txt")
+        head = self.pointer_commit("fix", (self.module, "3"), (self.other, "4"))
+        plan = self.plan()
+        for h in plan["hunks"]:
+            if h["file"] != self.other:
+                h["target"] = owner
+        result = self.apply(plan, "--keep-unassigned")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assert_rewrite(head, report)
+        self.assert_pointer("HEAD^", self.module, "3")
+        self.assert_pointer("HEAD^", self.other, "2")
+        self.assertEqual(self.git("show", "HEAD^:api.txt"), b"fixed\n")
+        self.assertEqual(report["residual_hunks"], 1)
+
+    def test_gitlink_conflict_and_tamper_preserve_checkout(self):
+        owner = self.pointer_fixture()
+        self.pointer_commit("first", (self.module, "3"))
+        self.pointer_commit("second", (self.module, "4"))
+        plan = self.plan()
+        plan["hunks"][0]["target"] = owner
+        self.assert_rejected(plan, "Gitlink conflict")
+        plan["hunks"][0]["old"] = "1" * len(self.base)
+        self.assert_rejected(plan, "Only hunk target fields")
+
+    def test_uninitialized_gitlink_addition_needs_separate_review(self):
+        self.write("setup.txt", "setup\n")
+        self.commit("setup")
+        self.pointer_fixture()
+        result = self.command("plan", "--repo", str(self.repo), "--commit", "HEAD",
+                              "--base", self.base, "--out", str(self.planpath))
+        self.assertIn("existing gitlink updates", result.stderr)
+        self.assertFalse(self.planpath.exists())
+
+    def test_move_gitlink_after_anchor(self):
+        owner = self.pointer_fixture()
+        self.write("later.txt", "later\n")
+        self.commit("later")
+        head = self.pointer_commit("update", (self.module, "3"))
+        result = self.move(owner)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assert_rewrite(head, report)
+        self.assert_pointer(report["moved"], self.module, "3")
+        self.assertEqual(self.git("rev-parse", "HEAD^^").decode().strip(), owner)
+
     def test_binary_addition_is_rejected(self):
         self.write("owner.txt", "owner\n")
         self.commit("owner")

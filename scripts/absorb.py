@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Absorb an ancestor commit or move a HEAD commit while preserving the final tree."""
+"""Absorb fixes or submodule updates, or move HEAD while preserving the final tree."""
 import argparse
 import difflib
 import json
@@ -23,30 +23,53 @@ def sha(repo, ref):
     return git(repo, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
 
 
-def inspect(repo, commit, base, allow_single=False, allow_older=True):
-    head = sha(repo, "HEAD")
-    commit, base = sha(repo, commit), sha(repo, base)
-    if not allow_older and commit != head:
-        raise ValueError("Only a HEAD commit is supported.")
-    if git(repo, "status", "--porcelain").strip():
+def dirty(repo):
+    return git(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").strip()
+
+
+def history(repo, base):
+    head, base = sha(repo, "HEAD"), sha(repo, base)
+    if dirty(repo):
         raise ValueError("Working tree must be clean, including untracked files.")
     branch = git(repo, "symbolic-ref", "HEAD").decode().strip()
-    git(repo, "merge-base", "--is-ancestor", base, commit)
-    git(repo, "merge-base", "--is-ancestor", commit, head)
+    git(repo, "merge-base", "--is-ancestor", base, head)
     if git(repo, "rev-list", "--merges", base + ".." + head).strip():
         raise ValueError("Merge commits in the rewrite range are unsupported.")
     commits = git(repo, "rev-list", "--reverse", base + ".." + head).decode().splitlines()
+    return head, base, branch, commits
+
+
+def changes(repo, commit):
+    raw = git(repo, "diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none",
+              "-z", commit + "^", commit).split(b"\0")
+    for info, path in zip(raw[::2], raw[1::2]):
+        before, after, old, new, status = info.decode().split()
+        yield before[1:], after, old, new, status, path
+
+
+def link_hunk(path, old, new, number):
+    return {"id": number, "file": path.decode(), "change": "gitlink", "old": old,
+            "new": new, "candidates": [], "target": None}
+
+
+def inspect(repo, commit, base, allow_single=False, allow_older=True):
+    head, base, branch, commits = history(repo, base)
+    commit = sha(repo, commit)
+    if not allow_older and commit != head:
+        raise ValueError("Only a HEAD commit is supported.")
+    git(repo, "merge-base", "--is-ancestor", commit, head)
     if commit not in commits or (not allow_single and commits.index(commit) < 1):
         raise ValueError("No preceding destination commits after the base.")
     eligible = set(commits[:commits.index(commit)])
-    changes = git(repo, "diff", "--raw", "--no-abbrev", "--no-renames", "-z", commit + "^", commit).split(b"\0")
     hunks = []
-    for i in range(0, len(changes) - 1, 2):
-        info, path = changes[i].decode(), changes[i + 1].decode()
-        oldmode, newmode, _, _, status = info.split()
+    for oldmode, newmode, old, new, status, name in changes(repo, commit):
+        if oldmode == newmode == "160000" and status == "M":
+            hunks.append(link_hunk(name, old, new, len(hunks) + 1))
+            continue
+        path = name.decode()
         if status not in ("M", "A") or newmode not in ("100644", "100755"):
-            raise ValueError(f"Only added or modified regular text files are supported: {path}")
-        if status == "M" and oldmode[1:] != newmode:
+            raise ValueError(f"Expected added or modified regular text files or existing gitlink updates: {path}")
+        if status == "M" and oldmode != newmode:
             raise ValueError(f"Mode changes are unsupported: {path}")
         before = b"" if status == "A" else git(repo, "show", commit + "^:" + path)
         after = git(repo, "show", commit + ":" + path)
@@ -77,8 +100,43 @@ def inspect(repo, commit, base, allow_single=False, allow_older=True):
                           "old": old[a:b], "new": new[c:d], "candidates": candidates,
                           "target": owners[0] if len(owners) == 1 else None})
     if not hunks:
-        raise ValueError("No text changes to absorb.")
+        raise ValueError("No changes to absorb.")
     return {"head": head, "commit": commit, "base": base, "branch": branch, "hunks": hunks}, commits
+
+
+def check_link(repo, env, path, old, context):
+    entry = git(repo, "ls-files", "--stage", "-z", "--", path, env=env)
+    if entry != f"160000 {old} 0\t{path}\0".encode():
+        raise ValueError(f"Gitlink conflict for {path!r}: expected {old} before {context}.")
+
+
+def update_link(repo, env, hunk):
+    path = hunk["file"]
+    check_link(repo, env, path, hunk["old"], f"hunk {hunk['id']}")
+    git(repo, "update-index", "--cacheinfo", "160000", hunk["new"], path, env=env)
+
+
+def replay(repo, env, commit, phase):
+    # Git can hide links via configuration or try a three-way submodule merge.
+    # Require the exact recorded starting pointer, even for uninitialized modules.
+    for mode, _, old, _, _, name in changes(repo, commit):
+        if mode == "160000":
+            check_link(repo, env, name.decode(), old, commit)
+    delta = git(repo, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=short",
+                "--ignore-submodules=none", "--no-renames", commit + "^", commit)
+    if delta:
+        apply_patch_with_context(repo, delta, env, phase, commit)
+
+
+def apply_hunks(repo, env, source, hunks, phase, commit):
+    for path in sorted({h["file"] for h in hunks}):
+        group = [h for h in hunks if h["file"] == path]
+        if group[0]["change"] == "gitlink":
+            for hunk in group:
+                update_link(repo, env, hunk)
+        else:
+            delta = patch(repo, source, path, group)
+            apply_patch_with_context(repo, delta, env, phase, commit, group, path)
 
 
 def patch(repo, head, path, hunks):
@@ -136,6 +194,7 @@ def apply(repo, planpath, keep_unassigned=False):
     plan = json.loads(planpath.read_text())
     fresh, commits = inspect(repo, plan["commit"], plan["base"])
     cleanup = plan["commit"]
+    sources = [cleanup]
     eligible = commits[:commits.index(cleanup)]
     if len(plan["hunks"]) != len(fresh["hunks"]):
         raise ValueError("Plan hunks changed; regenerate it.")
@@ -153,10 +212,15 @@ def apply(repo, planpath, keep_unassigned=False):
     residual = [h for h in plan["hunks"] if h["target"] is None]
     if not targets:
         raise ValueError("No assigned hunks to absorb; branch was not updated.")
-    earliest = min(commits.index(c) for c in targets)
-    rewrite = [c for c in commits[earliest:] if c != cleanup]
-    raw = {c: git(repo, "cat-file", "commit", c)
-           for c in rewrite + ([cleanup] if residual else [])}
+    positions = {c: i for i, c in enumerate(commits)}
+    earliest = min(positions[c] for c in targets.union(sources))
+    assignments = {}
+    for h in plan["hunks"]:
+        if h["target"] is None:
+            continue
+        assignments.setdefault(h["target"], []).append(h)
+    skipped = set(sources)
+    raw = {c: git(repo, "cat-file", "commit", c) for c in commits[earliest:]}
     for c, value in raw.items():
         if b"\ngpgsig" in value.split(b"\n\n", 1)[0]:
             raise ValueError(f"Signed commit would lose its signature: {c}")
@@ -165,39 +229,30 @@ def apply(repo, planpath, keep_unassigned=False):
     mapping = {}
     with tempfile.TemporaryDirectory(prefix="git-absorb-") as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
-        parent = sha(repo, rewrite[0] + "^")
+        parent = sha(repo, commits[earliest] + "^")
         git(repo, "read-tree", parent, env=env)
         for commit in commits[earliest:]:
-            if commit == cleanup:
-                if residual:
-                    for path in sorted({h["file"] for h in residual}):
-                        delta = patch(repo, cleanup, path, [h for h in residual if h["file"] == path])
-                        apply_patch_with_context(repo, delta, env, "retain-residual", cleanup,
-                                                 [h for h in residual if h["file"] == path], path)
-                    tree = git(repo, "write-tree", env=env).decode().strip()
-                    parent = create_commit(repo, raw[cleanup], tree, parent, env)
-                    mapping[cleanup] = parent
-                continue
-            original = git(repo, "diff", "--binary", "--no-ext-diff", commit + "^", commit)
-            if original:
-                apply_patch_with_context(repo, original, env, "replay-original", commit)
-            selected = [h for h in plan["hunks"] if h["target"] == commit]
-            for path in sorted({h["file"] for h in selected}):
-                delta = patch(repo, cleanup, path, [h for h in selected if h["file"] == path])
-                apply_patch_with_context(repo, delta, env, "absorb-selected", commit,
-                                         [h for h in selected if h["file"] == path], path)
+            if commit in skipped:
+                if not residual:
+                    continue
+                apply_hunks(repo, env, cleanup, residual, "retain-residual", commit)
+            else:
+                replay(repo, env, commit, "replay-original")
+                selected = assignments.get(commit, [])
+                apply_hunks(repo, env, cleanup, selected, "absorb-selected", commit)
             tree = git(repo, "write-tree", env=env).decode().strip()
             parent = create_commit(repo, raw[commit], tree, parent, env)
             mapping[commit] = parent
         if git(repo, "rev-parse", parent + "^{tree}") != git(repo, "rev-parse", plan["head"] + "^{tree}"):
             raise ValueError("Final tree differs; branch was not updated.")
-        if git(repo, "status", "--porcelain").strip() or git(repo, "symbolic-ref", "HEAD").decode().strip() != plan["branch"]:
+        if dirty(repo) or git(repo, "symbolic-ref", "HEAD").decode().strip() != plan["branch"]:
             raise ValueError("Checkout changed during rewrite; branch was not updated.")
         report = {"head": parent, "backup": backup, "destinations": len(targets), "mapping": mapping,
                   "residual": mapping.get(cleanup), "residual_hunks": len(residual),
-                  "absorbed": cleanup, "replayed_descendants": len(commits) - commits.index(cleanup) - 1}
+                  "absorbed": cleanup,
+                  "replayed_descendants": sum(c not in skipped for c in commits[positions[sources[0]] + 1:])}
         planpath.with_suffix(".result.json").write_text(json.dumps(report, indent=2) + "\n")
-        git(repo, "update-ref", "-m", "absorb commit into preceding owners", plan["branch"], parent, plan["head"])
+        git(repo, "update-ref", "-m", "absorb changes into reviewed owners", plan["branch"], parent, plan["head"])
     print(json.dumps(report, indent=2))
 
 
@@ -226,16 +281,13 @@ def move(repo, commit, after, base, out):
         parent = after
         git(repo, "read-tree", parent, env=env)
         for current in order:
-            delta = git(repo, "diff", "--binary", "--no-ext-diff", current + "^", current)
-            if delta:
-                apply_patch_with_context(repo, delta, env,
-                                         "move-selected" if current == head else "replay-original", current)
+            replay(repo, env, current, "move-selected" if current == head else "replay-original")
             tree = git(repo, "write-tree", env=env).decode().strip()
             parent = create_commit(repo, raw[current], tree, parent, env)
             mapping[current] = parent
         if git(repo, "rev-parse", parent + "^{tree}") != git(repo, "rev-parse", head + "^{tree}"):
             raise ValueError("Final tree differs; branch was not updated.")
-        if git(repo, "status", "--porcelain").strip() or git(repo, "symbolic-ref", "HEAD").decode().strip() != state["branch"]:
+        if dirty(repo) or git(repo, "symbolic-ref", "HEAD").decode().strip() != state["branch"]:
             raise ValueError("Checkout changed during rewrite; branch was not updated.")
         report = {"head": parent, "moved": mapping[head], "after": after, "backup": backup,
                   "mapping": mapping, "changed": True}
