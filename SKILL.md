@@ -1,6 +1,6 @@
 ---
 name: git-absorb-commit
-description: Absorb a cleanup or fixup commit (HEAD or an ancestor) into preceding owners, or move it beside a related earlier commit while keeping dependent fixes with later owners. Preserve the final tree. Supports modified text hunks, new text files, and explicitly retained residual changes.
+description: Absorb a cleanup commit into earlier owners, fold submodule pointer updates into related commits in one batch, or move a HEAD fix beside its owner. Preserve the final Git tree and optionally retain unassigned changes.
 ---
 
 # Absorb or move a related fix
@@ -12,6 +12,7 @@ Use the bundled Python 3 script for planning and rewriting. It uses a temporary 
 Choose the requested outcome:
 
 - **Absorb:** eliminate the cleanup commit by folding its changes into earlier owners, optionally retaining an explicitly requested residual commit. Follow the workflow below.
+- **Submodules:** read [Absorb Git submodule updates](references/submodules.md) for mixed fixes or a batch of pointer-only commits. Use `plan-links` for batches. Its destinations may include a related later release.
 - **Move:** keep the fix as a separate commit immediately after a named earlier commit. Read [Move a related fix](references/move-related-fix.md). A request to move does not authorize absorbing the main fix into the anchor. When the commit mixes that fix with later feature corrections, inspect dependencies before choosing between a whole-commit move and partial absorption followed by a move.
 
 ## Absorption workflow
@@ -19,7 +20,7 @@ Choose the requested outcome:
 1. Read applicable repository instructions. Inspect `git status --short`, branch, target diff, and the branch base. Use the repository's default branch, not an assumed `main`. Resolve the boundary with `git merge-base HEAD <base-ref>`.
 2. Absorption accepts HEAD or an older ancestor after the base. The plan records the checkout `head` separately from the selected `commit`; blame comes from the selected commit’s parent, and destinations must precede that commit. Descendants replay in order automatically. This is covered by an explicit absorption request and needs no separate approval merely because the commit is older. Moving a separate fix remains HEAD-only.
 
-   The script supports a nonempty **commit on the current branch**, added or modified UTF-8 regular text files, and linear history since the boundary. Text must end with a newline unless empty. It rejects dirty worktrees, merges, deletions/renames, mode changes to existing files, and signed commits that would need rewriting. If unsupported, explain the limitation; do not reset, drop changes, or broaden the rewrite automatically. Ask only for genuinely missing scope or a necessary alternative.
+   The script supports a nonempty **commit on the current branch**, added or modified UTF-8 regular text files, updates to existing gitlinks (mode `160000`), and linear history since the boundary. Text must end with a newline unless empty. It rejects dirty worktrees, merges, deletions/renames, mode changes to existing files, and signed commits that would need rewriting. If unsupported, explain the limitation; do not reset, drop changes, or broaden the rewrite automatically. Ask only for genuinely missing scope or a necessary alternative.
 3. Generate a plan outside the repository:
 
    ```bash
@@ -29,11 +30,12 @@ Choose the requested outcome:
 4. Read the JSON plan and review every assignment:
 
    - `change: "modify"` hunks show old/new lines and blame candidates, with counts and commit subjects. A sole eligible owner is filled automatically. For a hunk spanning several commits, inspect `git show <candidate> -- <file>` and choose the commit that introduced the construct being corrected. Formatting of a combined construct normally belongs to the commit that assembled it.
+   - `change: "gitlink"` records one atomic pointer update with full old and new object IDs. Choose a target explicitly after checking its dependencies.
    - `change: "add"` contains an entire new file, including an empty file. It has no blame candidates and its `target` stays unset. Use a user-specified owner or inspect earlier commits for evidence such as the import or feature that requires the missing file. Do not guess from the latest directory edit; ask only if ownership remains unclear.
    - Keep assignments within the user's intended scope and after the base. Do not assign a whole modified file by its latest edit date, pick by majority alone, or rewrite upstream commits outside the boundary.
 
 5. Edit **only each hunk's `target`** in the plan, using a full commit SHA. The script validates the remaining plan. Targets must precede the selected commit and follow the base; descendants cannot be destinations. The default remains all-or-nothing: every hunk needs an eligible target. Only when the user explicitly permits a residual commit or authorizes moving the main fix separately while folding dependent changes into their owners, leave intentionally unabsorbed hunks at `target: null` and use `--keep-unassigned` on apply. Do not invent owners merely to clear ambiguity. At least one hunk must be assigned; all-null plans are rejected without a rewrite. Added files move whole to one owner, and their paths must be absent at that destination. If a changed block or added file genuinely contains unrelated fixes for multiple owners, the script cannot split it further. Prepare a finer patch split within the authorized scope and regenerate the plan, or retain the block when permitted; ask only when that needs an unresolved ownership decision. Independent changed blocks within the same modified file are already separate hunks.
-6. Give a short update with the number of destination commits and any residual hunks. An explicit user request to eliminate/absorb the commit authorizes the local rewrite; do not ask again. For a review-only request, stop after planning.
+6. For a preview, run the apply command below with `--dry-run`. It verifies replay and tree equality without updating refs or writing a result file. It can create unreachable Git objects. Give a short update with the number of destination commits and any residual hunks. An explicit user request to eliminate/absorb the commit authorizes the local rewrite; do not ask again. For a review-only request, stop after planning.
 7. Apply:
 
    ```bash

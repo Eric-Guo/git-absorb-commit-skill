@@ -24,7 +24,7 @@ If the user's requested whole-commit move has such dependencies and the handling
      --out /tmp/move-result.json
    ```
 
-   The anchor must be the base or a preceding commit after it. The command applies HEAD immediately after the anchor in a temporary index, then replays intervening commits in their original order. It verifies the final tree and preserves messages and author/committer metadata before updating the current branch. It leaves the live index and working tree untouched. The same text-file, linear-history, clean-checkout, and signature restrictions apply as for absorption.
+   The anchor must be the base or a preceding commit after it. The command applies HEAD immediately after the anchor in a temporary index, then replays intervening commits in their original order. It verifies the final tree and preserves messages and author/committer metadata before updating the current branch. It leaves the live index and working tree untouched. The same text, [gitlink](submodules.md), linear-history, clean-checkout and signature restrictions apply as for absorption.
 
    The result contains `head`, `moved`, `after`, `mapping`, `backup`, and `changed`. `moved` can differ from the new HEAD because later commits remain after it. If already adjacent, it returns `changed: false`, an empty mapping, and no new backup. Treat a nonzero exit as failure; a result file alone is not proof of a branch update.
 

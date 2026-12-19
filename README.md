@@ -45,7 +45,7 @@ Read [SKILL.md](SKILL.md) for the complete ownership-review and verification wor
 
 ## Direct command-line use
 
-Replace all paths and choose the correct base branch for your repository. The commit must be `HEAD`. Save the plan **outside** the target repository so it stays clean.
+Replace all paths and choose the correct base branch for your repository. The example uses `HEAD`. You can also select an ancestor after the base. Save the plan **outside** the target repository so it stays clean.
 
 ```sh
 REPO=/path/to/your/repository
@@ -57,7 +57,7 @@ python3 "$SKILL/scripts/absorb.py" plan \
   --out /tmp/absorb-plan.json
 ```
 
-Review every hunk in the JSON plan. Modify only its `target`: use the full SHA of an intended owner **after the base and before HEAD**. A sole eligible blame candidate is prefilled; it still requires review. New files have no blame history. Do not choose a target by majority alone or move changes into an upstream commit.
+Review every hunk in the JSON plan. Modify only its `target`: use the full SHA of an intended owner **after the base and before the selected commit**. A sole eligible blame candidate is prefilled; it still requires review. New files have no blame history. Do not choose a target by majority alone or move changes into an upstream commit.
 
 Apply an entirely assigned plan:
 
@@ -91,6 +91,18 @@ The move command preserves the order of intervening commits and checks exact fin
 
 For a mixed fix, first absorb dependent corrections with `--keep-unassigned`, then move the returned residual using the current anchor from the old-to-new mapping. Read [Move a related fix](references/move-related-fix.md) for dependency review, combined test patches, and code adaptation when automatic replay is insufficient.
 
+## Submodules and previews
+
+A single fix may contain text and updates to existing Git submodule pointers (mode `160000`). To combine multiple pointer-only commits into related commits or releases, use [the submodule workflow](references/submodules.md). It works with uninitialized submodules and preserves child repositories.
+
+```sh
+python3 "$SKILL/scripts/absorb.py" plan-links --repo "$REPO" --base "$BASE" --out /tmp/links.json
+# Review the selected commits and assign every target in the JSON file.
+python3 "$SKILL/scripts/absorb.py" apply --repo "$REPO" --plan /tmp/links.json --dry-run
+```
+
+Repeat `--commit <sha>` on `plan-links` to limit the selection. Both plan types support `apply --dry-run`. It checks the rewrite without changing refs, and prints the proposed mapping. Remove the flag to apply a reviewed plan.
+
 ## Safety and limits
 
 - Uses a temporary index and updates only the current branch, with an expected-old-SHA check
@@ -100,7 +112,7 @@ For a mixed fix, first absorb dependent corrections with `--keep-unassigned`, th
 - A failed patch leaves the branch, working tree, and live index unchanged, but may leave a backup ref and unreachable Git objects
 - Rewriting changes commit IDs; coordinate before rewriting history already shared with others
 - The base boundary must be correct: the script does not infer which other branch refs you consider protected
-- Supports nonempty HEAD or ancestor commits containing added or modified UTF-8 regular text files; nonempty files must end in a newline
+- Supports nonempty HEAD or ancestor commits containing updates to existing gitlinks or added or modified UTF-8 regular text files. Nonempty text files must end in a newline.
 - Rejects merges in the rewrite range, deletions, renames, existing-file mode changes, and signatures that would be lost by rewriting
 - Cannot split one changed block or one added file between multiple owners; retain it or prepare a finer split separately
 - A partial plan can still conflict; inspect the reported commit, phase, file, and hunk IDs instead of forcing a resolution
