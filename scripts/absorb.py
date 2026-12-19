@@ -212,7 +212,7 @@ def create_commit(repo, raw_commit, tree, parent, env):
                  data=message, env=dict(env, **metadata)).decode().strip()
 
 
-def apply(repo, planpath, keep_unassigned=False):
+def apply(repo, planpath, keep_unassigned=False, dry_run=False):
     plan = json.loads(planpath.read_text())
     batch = plan.get("mode") == "links"
     if batch:
@@ -261,8 +261,10 @@ def apply(repo, planpath, keep_unassigned=False):
     for c, value in raw.items():
         if b"\ngpgsig" in value.split(b"\n\n", 1)[0]:
             raise ValueError(f"Signed commit would lose its signature: {c}")
-    backup = "refs/backup/absorb-" + plan["head"][:12] + "-" + uuid.uuid4().hex[:8]
-    git(repo, "update-ref", backup, plan["head"], "0" * len(plan["head"]))
+    backup = None
+    if not dry_run:
+        backup = "refs/backup/absorb-" + plan["head"][:12] + "-" + uuid.uuid4().hex[:8]
+        git(repo, "update-ref", backup, plan["head"], "0" * len(plan["head"]))
     mapping = {}
     with tempfile.TemporaryDirectory(prefix="git-absorb-") as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
@@ -288,8 +290,11 @@ def apply(repo, planpath, keep_unassigned=False):
                   "residual": mapping.get(cleanup), "residual_hunks": len(residual),
                   "absorbed": sources if batch else cleanup,
                   "replayed_descendants": sum(c not in skipped for c in commits[positions[sources[0]] + 1:])}
-        planpath.with_suffix(".result.json").write_text(json.dumps(report, indent=2) + "\n")
-        git(repo, "update-ref", "-m", "absorb changes into reviewed owners", plan["branch"], parent, plan["head"])
+        if dry_run:
+            report["dry_run"] = True
+        else:
+            planpath.with_suffix(".result.json").write_text(json.dumps(report, indent=2) + "\n")
+            git(repo, "update-ref", "-m", "absorb changes into reviewed owners", plan["branch"], parent, plan["head"])
     print(json.dumps(report, indent=2))
 
 
@@ -349,6 +354,7 @@ def main():
     p = sub.add_parser("apply")
     p.add_argument("--repo", required=True)
     p.add_argument("--plan", type=Path, required=True)
+    p.add_argument("--dry-run", action="store_true", help="Verify the proposed rewrite without updating any refs")
     p.add_argument("--keep-unassigned", action="store_true",
                    help="Keep null-target hunks in a final residual commit; at least one assigned hunk is required")
     p = sub.add_parser("move", help="Move HEAD immediately after an earlier commit without absorbing it")
@@ -372,7 +378,7 @@ def main():
             args.out.write_text(json.dumps(plan, indent=2) + "\n")
             print(f"Saved {len(plan['hunks'])} hunks to {args.out}; review every target before apply.")
         elif args.command == "apply":
-            apply(args.repo, args.plan, keep_unassigned=args.keep_unassigned)
+            apply(args.repo, args.plan, keep_unassigned=args.keep_unassigned, dry_run=args.dry_run)
         else:
             move(args.repo, args.commit, args.after, args.base, args.out)
     except (ValueError, UnicodeError, OSError, KeyError) as error:

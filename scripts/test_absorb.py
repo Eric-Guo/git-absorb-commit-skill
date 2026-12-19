@@ -652,6 +652,23 @@ class AbsorbTest(unittest.TestCase):
         plan["hunks"].pop()
         self.assert_rejected(plan, "Plan hunks changed")
 
+    def test_dry_run_verifies_gitlinks_without_updating_refs_or_writing_report(self):
+        owner = self.pointer_fixture()
+        self.pointer_commit("sync", (self.module, "3"))
+        plan = self.plan()
+        plan["hunks"][0]["target"] = owner
+        refs = self.git("show-ref")
+        index = self.git("ls-files", "--stage")
+        preview = self.apply(plan, "--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        report = json.loads(preview.stdout)
+        self.assertTrue(report["dry_run"])
+        self.assertIsNone(report["backup"])
+        self.assertEqual(self.git("show-ref"), refs)
+        self.assertEqual(self.git("ls-files", "--stage"), index)
+        self.assertFalse(self.planpath.with_suffix(".result.json").exists())
+        self.assertEqual(json.loads(self.apply(plan).stdout)["head"], report["head"])
+
     def test_batch_rejects_target_removed_by_same_plan(self):
         owner = self.pointer_fixture()
         first = self.pointer_commit("first", (self.module, "3"))
